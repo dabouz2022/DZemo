@@ -9,7 +9,7 @@ echo ===============================================================
 echo This script will automatically download and install:
 echo 1. Python (if missing)
 echo 2. Ollama AI Engine (if missing)
-echo 3. The Gemma 3:4b Local AI Model (if missing)
+echo 3. The Gemma 3:1b Local AI Model (if missing)
 echo 4. All Python Dependencies
 echo ===============================================================
 echo.
@@ -70,14 +70,17 @@ if %errorlevel% neq 0 (
 echo.
 echo [INFO] Checking local AI model...
 :: We use pull to download if missing, or update if exists. This might take a while if new.
-echo Pulling gemma3:4b from Ollama (This is a ~2.5GB download if first time)...
-ollama pull gemma3:4b
+echo Pulling gemma3:1b from Ollama (This is a ~815MB download if first time)...
+ollama pull gemma3:1b
 if %errorlevel% neq 0 (
-    echo [ERROR] Failed to pull the gemma3:4b model. Make sure Ollama is running in your taskbar!
+    echo [ERROR] Failed to pull the gemma3:1b model. Make sure Ollama is running in your taskbar!
     pause
     exit /b
 )
-echo [OK] Model gemma3:4b is ready.
+echo [OK] Model gemma3:1b is ready.
+:: NOTE: The app prefers gemma3:1b (fast on MX150/2GB-VRAM laptops) but falls back
+:: to gemma3:4b automatically if that is the only model you have pulled.
+:: To use a different model, set the EMODZ_OLLAMA_MODEL environment variable.
 
 
 :: ------------------------------------------------------------------

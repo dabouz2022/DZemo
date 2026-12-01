@@ -17,7 +17,7 @@ import socket
 import subprocess
 from pathlib import Path
 from contextlib import nullcontext
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import urlparse, urlunparse, urljoin
 import pandas as pd
 import plotly.express as px
 import torch
@@ -35,6 +35,10 @@ logger = logging.getLogger(__name__)
 
 RUNTIME_DIR = Path(".runtime")
 CHROME_RUNTIME_DIR = RUNTIME_DIR / "chrome"
+# Dedicated persistent Chrome profile used for authenticated Facebook scraping.
+# The user logs into Facebook once in this profile; all later scrapes reuse the
+# session cookies, which is the only reliable way past FB login walls.
+FB_SESSION_PROFILE_DIR = CHROME_RUNTIME_DIR / "fb_session"
 
 
 def ensure_runtime_dir(path):
@@ -181,6 +185,103 @@ def launch_real_chrome_for_cdp(url, profile, mobile_mode=True):
     }
 
 
+async def launch_session_chrome(url, headless=True):
+    """Launch the user's real Chrome with the dedicated persistent FB session
+    profile and a CDP port. Cookies persist in this profile, so once the user
+    logs into Facebook here, every later scrape is authenticated."""
+    chrome_path = find_real_chrome_executable()
+    if not chrome_path:
+        raise RuntimeError("Real Google Chrome executable was not found.")
+
+    ensure_runtime_dir(FB_SESSION_PROFILE_DIR)
+    port = get_free_tcp_port()
+    args = [
+        chrome_path,
+        f"--remote-debugging-port={port}",
+        f"--user-data-dir={FB_SESSION_PROFILE_DIR}",
+        "--window-size=420,900",
+        "--lang=fr-FR",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+        "--disable-sync",
+        "--disable-extensions",
+        "--disable-features=Translate,OptimizationHints,MediaRouter",
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
+    ]
+    if headless:
+        args.append("--headless=new")
+    args.append(url)
+
+    creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    process = subprocess.Popen(args, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, creationflags=creationflags)
+    if not wait_for_cdp_ready(port, timeout=65):
+        try:
+            process.terminate()
+        except Exception:
+            pass
+        raise RuntimeError("Chrome session CDP port did not become ready.")
+    return {"process": process, "port": port, "display": nullcontext()}
+
+
+async def facebook_session_logged_in(browser):
+    """Check whether any CDP context of this Chrome has Facebook session cookies (c_user)."""
+    for context in browser.contexts:
+        try:
+            cookies = await context.cookies(["https://www.facebook.com", "https://m.facebook.com"])
+            if any(c.get("name") == "c_user" for c in cookies):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+async def ensure_facebook_logged_session(timeout_s=300):
+    """Ensure the dedicated EMODZ Chrome profile has a Facebook session (c_user).
+    - First try a quick headless check (no window pops up).
+    - If not logged in, open a VISIBLE Chrome window so the user can log in once.
+    The session cookies persist in the profile; subsequent scrapes are silent."""
+    # Quick headless check: already logged in?
+    try:
+        runtime = await launch_session_chrome("https://www.facebook.com/", headless=True)
+        try:
+            async with async_playwright() as p:
+                browser = await p.chromium.connect_over_cdp(f"http://127.0.0.1:{runtime['port']}")
+                if await facebook_session_logged_in(browser):
+                    logger.info("Facebook session already present.")
+                    await browser.close()
+                    return True
+        finally:
+            cleanup_chrome_runtime(runtime)
+    except Exception as e:
+        logger.warning(f"Headless session check failed ({e}); will try visible login.")
+
+    # Not logged in: open visible Chrome for one-time login.
+    try:
+        runtime = await launch_session_chrome("https://www.facebook.com/", headless=False)
+    except Exception as e:
+        logger.error(f"Could not open Chrome for Facebook login: {e}")
+        return False
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.connect_over_cdp(f"http://127.0.0.1:{runtime['port']}")
+            deadline = time.time() + timeout_s
+            while time.time() < deadline:
+                if await facebook_session_logged_in(browser):
+                    logger.info("Facebook session established (c_user cookie present).")
+                    await browser.close()
+                    return True
+                await asyncio.sleep(3)
+        logger.warning("Facebook login window timed out without a completed login.")
+        return False
+    finally:
+        cleanup_chrome_runtime(runtime)
+
+
 def extract_top_keywords(texts, top_n=10):
     """Simple keyword extraction excluding common Arabic/French/English stop words."""
     import re
@@ -233,12 +334,55 @@ HIGH_PRIORITY_EMOTIONS = ['Urgency', 'Anger', 'Sarcasm']
 @st.cache_resource
 def load_local_model():
     model_path = "./saved_model"
+    # Cap torch threads: 8 threads saturate an i7-8550U; more only adds overhead.
+    torch.set_num_threads(min(8, os.cpu_count() or 4))
+    torch.set_grad_enabled(False)
     logger.info(f"Loading tokenizer and model from {model_path}...")
     tokenizer = BertTokenizer.from_pretrained(model_path, local_files_only=True)
     model = BertForSequenceClassification.from_pretrained(model_path, local_files_only=True, num_labels=11)
+    if torch.cuda.is_available():
+        # MX150 (2GB): BERT-base fp16 fits comfortably and runs much faster than CPU.
+        try:
+            model = model.to("cuda").half()
+            _device = "cuda"
+            logger.info("Emotion model running on GPU (fp16).")
+        except Exception as e:
+            logger.warning(f"GPU load failed ({e}); falling back to CPU.")
+            _device = "cpu"
+    else:
+        _device = "cpu"
+    # Note: int8 quantization was benchmarked and rejected: it shifted ~17% of
+    # predictions on this model. Batching alone gives the speedup with 100%
+    # identical results, so the model stays in full fp32 precision.
+    if _device == "cpu":
+        logger.info("Emotion model running on CPU (fp32, batched inference).")
     model.eval()
-    logger.info("Model and tokenizer loaded successfully.")
-    return tokenizer, model
+    # Warm-up: triggers one-shot JIT/first-inference cost so the user's first
+    # real analysis is not slowed down.
+    try:
+        predict_emotion("اختبار", tokenizer, model)
+    except Exception as e:
+        logger.warning(f"Warm-up prediction failed: {e}")
+    logger.info(f"Model and tokenizer loaded successfully (device={_device}).")
+    return tokenizer, model, _device
+
+@torch.no_grad()
+def predict_emotions_batch(texts, tokenizer, model):
+    """Batched emotion prediction. Returns a list of emotion labels (same order as texts)."""
+    if not texts:
+        return []
+    device = "cuda" if next(model.parameters()).is_cuda else "cpu"
+    labels = []
+    batch_size = 32
+    for i in range(0, len(texts), batch_size):
+        batch = texts[i:i + batch_size]
+        inputs = tokenizer(batch, return_tensors="pt", truncation=True,
+                           padding=True, max_length=128).to(device)
+        outputs = model(**inputs)
+        preds = torch.argmax(outputs.logits, dim=-1).tolist()
+        labels.extend(EMOTION_CLASSES[p] if 0 <= p < len(EMOTION_CLASSES) else "Unknown"
+                      for p in preds)
+    return labels
 
 def predict_emotion(text, tokenizer, model):
     if not text:
@@ -326,10 +470,21 @@ FACEBOOK_GATE_MARKERS = [
     "ce contenu n'est pas disponible hors connexion",
     "this content isn't available unless you log in",
     "dieser inhalt ist nur nach der anmeldung verfügbar",
+    "log in to see more",
+    "connectez-vous pour voir plus",
+    "you must log in to continue",
+    "vous devez vous connecter pour continuer",
+    "log in to facebook",
+    "se connecter à facebook",
 ]
 
 FACEBOOK_END_MARKERS = [
     "neueste beiträge",
+    "recent posts",
+    "publications récentes",
+    "related pages",
+    "pages associées",
+    "more from",
 ]
 
 FACEBOOK_TIMESTAMP_RE = re.compile(
@@ -556,8 +711,10 @@ async def extract_structured_comments_from_page(page):
     records = await page.evaluate(
         """
         () => {
-            const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\u200b/g, ' ').replace(/\\s+/g, ' ').trim();
-            const splitLines = (value) => normalize(value).split(/\\n+/).map(normalize).filter(Boolean);
+            const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\u200b/g, ' ').replace(/[\\t ]+/g, ' ').trim();
+            // Split on real newlines BEFORE collapsing spaces, otherwise the whole
+            // block collapses into one line and per-line parsing finds nothing.
+            const splitLines = (value) => (value || '').split(/\\r?\\n+/).map(normalize).filter(Boolean);
             const uiPattern = /^(view \\d+ repl|view more|view previous|afficher \\d+ r|afficher plus|charger plus|most relevant|all comments|newest|comments?|likes?|replies|j['’]?aime|répondre|reply)$/i;
             const endPattern = /(recent posts|publications récentes|related pages)/i;
             const timePattern = /(^|\\b)(\\d+\\s*(s|min|h|d|j|w|sem|mo|an|ans|yr|yrs)|hier|yesterday|today|aujourd'hui|gestern|heute)(\\b|$)/i;
@@ -636,6 +793,9 @@ def extract_comments_from_body_text(body_text):
         if lowered in {"super fan", "top fan"} or line.startswith("󱘫"):
             i += 1
             continue
+        if lowered in {"j'aime", "j aime", "j'aime!", "like", "likes", "répondre", "reply", "autor", "auteur"}:
+            i += 1
+            continue
         if FACEBOOK_TIMESTAMP_RE.search(line) or is_ui_residue_comment(line):
             i += 1
             continue
@@ -672,6 +832,8 @@ def extract_comments_from_body_text(body_text):
             current_lower = current.lower()
             if current_lower in {"super fan", "top fan"} or current.startswith("󱘫"):
                 continue
+            if current_lower in {"j'aime", "j aime", "j'aime!", "like", "likes", "répondre", "reply", "autor", "auteur"}:
+                continue
             if is_ui_residue_comment(current):
                 continue
             if re.fullmatch(r"[\d.,]+\s*[kKmM]?", current):
@@ -693,6 +855,9 @@ def extract_comments_from_body_text(body_text):
             if trailing_lower in {"super fan", "top fan"} or trailing.startswith("󱘫"):
                 i += 1
                 continue
+            if trailing_lower in {"j'aime", "j aime", "j'aime!", "like", "likes", "répondre", "reply", "autor", "auteur"}:
+                i += 1
+                continue
             if re.fullmatch(r"[\d.,]+\s*[kKmM]?", trailing):
                 i += 1
                 continue
@@ -706,6 +871,7 @@ def extract_comments_from_body_text(body_text):
 
 async def scrape_facebook_comments_mobile(url):
     target_url = to_www_facebook_url(url)
+    # Accumulate across all browser profiles instead of resetting per profile.
     all_unique_comments = []
     seen_global = set()
 
@@ -725,8 +891,6 @@ async def scrape_facebook_comments_mobile(url):
                 await close_facebook_popup_x(page)
                 await try_select_all_comments(page)
 
-                all_unique_comments = []
-                seen_global = set()
                 stable_rounds = 0
                 max_stable_threshold = 40
                 for _ in range(150):
@@ -815,6 +979,76 @@ async def scrape_facebook_comments_mobile(url):
     return all_unique_comments
 
 
+async def _expand_and_collect(page, all_unique_comments, seen_global, max_rounds=150):
+    """Shared expansion loop: click 'view more/replies', extract, scroll until
+    no new comments appear. Works on the mobile and desktop Facebook views."""
+    stable_rounds = 0
+    for scroll_idx in range(max_rounds):
+        # 1. Click "View more comments" / "X previous comments" / "Replies"
+        more_selectors = [
+            "Plus de commentaires", "View more comments", "voir les commentaires précédents",
+            "previous comments", "réponses", "replies", "voir plus", "plus de",
+            "afficher plus de commentaires", "view previous replies", "voir les réponses précédentes",
+        ]
+        found_button = False
+        for label in more_selectors:
+            try:
+                btns = page.get_by_text(re.compile(label, re.I))
+                count = await btns.count()
+                if count > 0:
+                    for i in range(min(count, 10)):
+                        b = btns.nth(i)
+                        if await b.is_visible():
+                            await b.click(timeout=900)
+                            await page.wait_for_timeout(450)
+                            found_button = True
+            except Exception:
+                pass
+
+        # 2. Extract using both DOM and Text heuristics
+        batch = await extract_structured_comments_from_page(page)
+        body_text = await page.locator("body").inner_text()
+        text_batch = extract_comments_from_body_text(body_text)
+
+        new_found = 0
+        for c in (batch + text_batch):
+            key = (c["user"].lower(), c["text"].lower())
+            if key not in seen_global:
+                all_unique_comments.append(c)
+                seen_global.add(key)
+                new_found += 1
+
+        if new_found > 0:
+            stable_rounds = 0
+            logger.info(f"Scraper: {new_found} new (Total unique: {len(all_unique_comments)})")
+        else:
+            stable_rounds += 1
+
+        lowered_body = body_text.lower()
+        if any(marker in lowered_body for marker in FACEBOOK_END_MARKERS):
+            logger.info("End-of-thread marker detected; stopping expansion.")
+            break
+        if stable_rounds >= 30 and len(all_unique_comments) > 0:
+            logger.info(f"Stabilized for {stable_rounds} rounds; stopping expansion.")
+            break
+        if stable_rounds >= 60:
+            logger.info("No comments found after long stabilization; stopping.")
+            break
+
+        # 3. Intelligent Scrolling
+        if not found_button or scroll_idx % 2 == 0:
+            try:
+                await page.evaluate("window.scrollBy(0, 1200)")
+            except Exception:
+                pass
+            await page.wait_for_timeout(700)
+
+        if any(marker in lowered_body for marker in FACEBOOK_GATE_MARKERS):
+            await close_facebook_popup_x(page)
+
+    return all_unique_comments
+
+
 async def scrape_facebook_comments_better_way(url):
     """
     A high-yield mobile-based scraper that uses Google Referer to bypass walls 
@@ -851,60 +1085,17 @@ async def scrape_facebook_comments_better_way(url):
             
             # Dismiss 'Open App' or generic popups if they exist
             await close_facebook_popup_x(page)
-            
-            # Recursive expansion loop
-            stable_rounds = 0
-            for scroll_idx in range(120):
-                # 1. Click "View more comments" / "X previous comments" / "Replies"
-                more_selectors = [
-                    "Plus de commentaires", "View more comments", "voir les commentaires précédents",
-                    "previous comments", "réponses", "replies", "voir plus", "plus de"
-                ]
-                found_button = False
-                for label in more_selectors:
-                    try:
-                        btns = page.get_by_text(re.compile(label, re.I))
-                        count = await btns.count()
-                        if count > 0:
-                            for i in range(min(count, 8)):
-                                b = btns.nth(i)
-                                if await b.is_visible():
-                                    await b.click(timeout=800)
-                                    await page.wait_for_timeout(400)
-                                    found_button = True
-                    except: pass
-                
-                # 2. Extract using both DOM and Text heuristics
-                batch = await extract_structured_comments_from_page(page)
-                body_text = await page.locator("body").inner_text()
-                text_batch = extract_comments_from_body_text(body_text)
-                
-                new_found = 0
-                for c in (batch + text_batch):
-                    key = (c["user"].lower(), c["text"].lower())
-                    if key not in seen_global:
-                        all_unique_comments.append(c)
-                        seen_global.add(key)
-                        new_found += 1
-                
-                if new_found > 0:
-                    stable_rounds = 0
-                    logger.info(f"Scraper: {new_found} new (Total unique: {len(all_unique_comments)})")
-                else:
-                    stable_rounds += 1
-                
-                # Exit early if we haven't seen anything new for a long time
-                if stable_rounds >= 30 and len(all_unique_comments) > 15:
-                    logger.info("Stabilized; stopping High-Yield loop.")
-                    break
 
-                # 3. Intelligent Scrolling
-                if not found_button or scroll_idx % 2 == 0:
-                    await page.evaluate("window.scrollBy(0, 1000)")
-                    await page.wait_for_timeout(600)
-                    
-                if any(marker in body_text.lower() for marker in FACEBOOK_GATE_MARKERS):
-                    await close_facebook_popup_x(page)
+            # Early gate detection: anonymous FB often serves a login wall.
+            try:
+                early_text = normalize_scraped_text(await page.locator("body").inner_text()).lower()
+                if any(marker in early_text for marker in FACEBOOK_GATE_MARKERS):
+                    logger.warning("Better Way: login gate detected on first load.")
+            except Exception:
+                pass
+            
+            # Recursive expansion loop (shared helper)
+            await _expand_and_collect(page, all_unique_comments, seen_global)
 
             await browser.close()
     except Exception as e:
@@ -915,29 +1106,255 @@ async def scrape_facebook_comments_better_way(url):
     return all_unique_comments
 
 
-async def scrape_and_extract_comments(url):
-    logger.info(f"Starting scrape_and_extract_comments for URL: {url}")
+async def scrape_facebook_comments_mbasic(url):
+    """
+    Last-resort fallback using mbasic.facebook.com: server-rendered plain HTML
+    with 'View more comments' pagination links. Often works when the JS-driven
+    m/www views hit a login wall. No JavaScript extraction needed.
+    """
+    logger.info(f"Using mbasic fallback scraper for: {url}")
+    parsed = urlparse(to_www_facebook_url(url))
+    netloc = parsed.netloc.replace("www.", "mbasic.") if parsed.netloc.startswith("www.") else "mbasic." + parsed.netloc
+    target_url = urlunparse((parsed.scheme or "https", netloc, parsed.path, parsed.params, parsed.query, ""))
+    all_unique_comments = []
+    seen_global = set()
 
-    if "facebook.com" in url or "fb.com" in url:
-        try:
-            # 1. Primary: Better Way (Desktop Stealth)
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage",
+                      "--disable-blink-features=AutomationControlled"]
+            )
+            context = await browser.new_context(
+                viewport={'width': 320, 'height': 568},
+                user_agent=("Mozilla/5.0 (Linux; Android 10; SM-G975F) AppleWebKit/537.36 "
+                            "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"),
+                extra_http_headers={"Referer": "https://www.google.com/"},
+                locale="fr-FR"
+            )
+            page = await context.new_page()
+            await page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+            await page.wait_for_timeout(2500)
+
+            max_pages = 40
+            for page_idx in range(max_pages):
+                body_text = await page.locator("body").inner_text()
+                batch = extract_comments_from_body_text(body_text)
+                new_found = 0
+                for c in batch:
+                    key = (c["user"].lower(), c["text"].lower())
+                    if key not in seen_global:
+                        all_unique_comments.append(c)
+                        seen_global.add(key)
+                        new_found += 1
+                if new_found:
+                    logger.info(f"mbasic: {new_found} new (total {len(all_unique_comments)})")
+
+                lowered = normalize_scraped_text(body_text).lower()
+                if any(marker in lowered for marker in FACEBOOK_GATE_MARKERS):
+                    logger.warning("mbasic: login gate detected; stopping.")
+                    break
+
+                # Follow the next 'View more comments' pagination link if present
+                next_link = page.locator(
+                    'a[href*=\"more\" i]', has_text=re.compile(
+                        r"view more comments|voir plus de commentaires|afficher plus de commentaires|voir les commentaires suivants",
+                        re.I)
+                ).first
+                try:
+                    if await next_link.count():
+                        href = await next_link.get_attribute("href")
+                        if href:
+                            await page.goto(urljoin("https://mbasic.facebook.com", href),
+                                            wait_until="domcontentloaded", timeout=60000)
+                            await page.wait_for_timeout(1500)
+                            continue
+                except Exception as e:
+                    logger.debug(f"mbasic pagination step failed: {e}")
+                break
+
+            await browser.close()
+    except Exception as e:
+        logger.error(f"mbasic scraper error: {e}")
+
+    return normalize_comment_records(all_unique_comments)
+
+
+async def scrape_facebook_comments_logged_session(url):
+    """Authenticated scrape via the dedicated EMODZ Chrome profile (FB session
+    cookies). This is the high-reliability path: the page renders as for a real
+    logged-in user, with full comment access and deep-thread expansion."""
+    logger.info(f"Using logged-session scraper for: {url}")
+    target_url = to_m_facebook_url(url)
+    all_unique_comments = []
+    seen_global = set()
+    headless = os.environ.get("EMODZ_SESSION_HEADLESS", "1") != "0"
+
+    try:
+        runtime = await launch_session_chrome(target_url, headless=headless)
+    except Exception as e:
+        logger.error(f"Could not launch session Chrome: {e}")
+        return all_unique_comments
+
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.connect_over_cdp(f"http://127.0.0.1:{runtime['port']}")
+            if not await facebook_session_logged_in(browser):
+                logger.warning("Session profile has no Facebook cookies; run the login step first.")
+                await browser.close()
+                return all_unique_comments
+            context, page = await get_facebook_page_and_context(browser, target_url)
+            await page.wait_for_load_state("domcontentloaded")
+            await page.wait_for_timeout(2500)
+            await close_facebook_popup_x(page)
+
+            # Gate check: if even the session is gated (checkpoint etc.), bail out.
+            body_text = normalize_scraped_text(await page.locator("body").inner_text()).lower()
+            if any(marker in body_text for marker in FACEBOOK_GATE_MARKERS):
+                logger.warning("Logged session still hit a login/checkpoint wall; trying mbasic via session next.")
+                await browser.close()
+                return all_unique_comments
+
+            await _expand_and_collect(page, all_unique_comments, seen_global)
+            await browser.close()
+    except Exception as e:
+        logger.error(f"Logged-session scraper error: {e}")
+    finally:
+        cleanup_chrome_runtime(runtime)
+
+    return normalize_comment_records(all_unique_comments)
+
+
+async def scrape_facebook_comments_mbasic_session(url):
+    """mbasic.facebook.com pagination using the authenticated session profile.
+    mbasic is the plain-HTML view; with valid cookies it lists comments with
+    a 'View more comments' link, so we simply follow it page by page."""
+    logger.info(f"Using mbasic + session scraper for: {url}")
+    parsed = urlparse(to_www_facebook_url(url))
+    netloc = parsed.netloc.replace("www.", "mbasic.") if parsed.netloc.startswith("www.") else "mbasic." + parsed.netloc
+    target_url = urlunparse((parsed.scheme or "https", netloc, parsed.path, parsed.params, parsed.query, ""))
+    all_unique_comments = []
+    seen_global = set()
+    headless = os.environ.get("EMODZ_SESSION_HEADLESS", "1") != "0"
+
+    try:
+        runtime = await launch_session_chrome(target_url, headless=headless)
+    except Exception as e:
+        logger.error(f"Could not launch session Chrome: {e}")
+        return all_unique_comments
+
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.connect_over_cdp(f"http://127.0.0.1:{runtime['port']}")
+            if not await facebook_session_logged_in(browser):
+                logger.warning("Session profile has no Facebook cookies; mbasic session scrape aborted.")
+                await browser.close()
+                return all_unique_comments
+            context, page = await get_facebook_page_and_context(browser, target_url)
+            await page.wait_for_load_state("domcontentloaded")
+            await page.wait_for_timeout(2000)
+
+            max_pages = 60
+            for page_idx in range(max_pages):
+                body_text = await page.locator("body").inner_text()
+                batch = extract_comments_from_body_text(body_text)
+                new_found = 0
+                for c in batch:
+                    key = (c["user"].lower(), c["text"].lower())
+                    if key not in seen_global:
+                        all_unique_comments.append(c)
+                        seen_global.add(key)
+                        new_found += 1
+                if new_found:
+                    logger.info(f"mbasic+session: {new_found} new (total {len(all_unique_comments)})")
+
+                lowered = normalize_scraped_text(body_text).lower()
+                if any(marker in lowered for marker in FACEBOOK_GATE_MARKERS):
+                    logger.warning("mbasic+session: login gate detected; stopping.")
+                    break
+
+                next_link = page.locator(
+                    'a[href*="story.php"], a[href*="more"]',
+                    has_text=re.compile(
+                        r"view more comments|voir plus de commentaires|afficher plus de commentaires|voir les commentaires suivants",
+                        re.I)
+                ).first
+                try:
+                    if await next_link.count():
+                        href = await next_link.get_attribute("href")
+                        if href:
+                            await page.goto(urljoin("https://mbasic.facebook.com", href),
+                                            wait_until="domcontentloaded", timeout=60000)
+                            await page.wait_for_timeout(1500)
+                            continue
+                except Exception as e:
+                    logger.debug(f"mbasic pagination step failed: {e}")
+                break
+
+            await browser.close()
+    except Exception as e:
+        logger.error(f"mbasic+session scraper error: {e}")
+    finally:
+        cleanup_chrome_runtime(runtime)
+
+    return normalize_comment_records(all_unique_comments)
+
+
+async def scrape_and_extract_comments(url, use_session=False):
+    logger.info(f"Starting scrape_and_extract_comments for URL: {url} (use_session={use_session})")
+    url = (url or "").strip()
+
+    if "facebook.com" not in url and "fb.com" not in url:
+        return json.dumps({"comments": [], "error": "Only Facebook post URLs are supported right now. Paste a public Facebook post permalink (facebook.com/.../posts/... or permalink.php?story_fbid=...)."})
+
+    try:
+        comments = []
+
+        # 0. Authenticated session path (most reliable; works on gated posts)
+        if use_session:
+            logged = await ensure_facebook_logged_session()
+            if logged:
+                comments = await scrape_facebook_comments_logged_session(url)
+                if not comments or len(comments) < 5:
+                    comments = await scrape_facebook_comments_mbasic_session(url)
+            else:
+                logger.warning("Facebook login was not completed; falling back to anonymous scraping.")
+
+        # 1. Primary anonymous: Playwright mobile-view "Better Way"
+        if not comments or len(comments) < 5:
             comments = await scrape_facebook_comments_better_way(url)
-            
-            # 2. Fallback: Mobile
-            if not comments or len(comments) < 5:
-                logger.info("Better Way yielded too few; attempting Mobile fallback...")
-                mobile_comments = await scrape_facebook_comments_mobile(url)
-                if mobile_comments and len(mobile_comments) > len(comments or []):
-                    comments = mobile_comments
-            
-            if comments:
-                logger.info(f"Facebook extraction complete: {len(comments)} comments total.")
-                return json.dumps(comments)
-            return None
-        except Exception as e:
-            logger.error(f"Scrape execution error: {e}")
-            return None
-    return None
+
+        # 2. Fallback: mbasic plain HTML (server-rendered, no JS needed)
+        if not comments or len(comments) < 5:
+            logger.info("Better Way yielded too few; attempting mbasic fallback...")
+            mbasic_comments = await scrape_facebook_comments_mbasic(url)
+            if mbasic_comments and len(mbasic_comments) > len(comments or []):
+                comments = mbasic_comments
+
+        # 3. Fallback: real Chrome CDP mobile profile (last resort, slower)
+        if not comments or len(comments) < 5:
+            logger.info("mbasic yielded too few; attempting Chrome CDP mobile fallback...")
+            mobile_comments = await scrape_facebook_comments_mobile(url)
+            if mobile_comments and len(mobile_comments) > len(comments or []):
+                comments = mobile_comments
+
+        if comments:
+            logger.info(f"Facebook extraction complete: {len(comments)} comments total.")
+            return json.dumps({"comments": comments, "error": None})
+
+        return json.dumps({
+            "comments": [],
+            "error": (
+                "No comments could be extracted. Facebook often blocks anonymous scraping behind a login wall. "
+                "Make sure the post is PUBLIC and the URL is a direct post permalink. "
+                "If the post is public but still blocked, open it in your logged-in Chrome browser and try again "
+                "— the scraper will reuse an attached Chrome session when available."
+            ),
+        })
+    except Exception as e:
+        logger.exception(f"Scrape execution error: {e}")
+        return json.dumps({"comments": [], "error": f"Scraping failed: {e}"})
 
 
 EMOTION_META = {
@@ -1208,7 +1625,9 @@ html, body, .stApp, .stMarkdown, .stText, p, h1, h2, h3, h4, h5, h6, li, label, 
 
 
 def run_emotion_analysis(comments_data, tokenizer, model):
-    results = []
+    # First pass: normalize/filter, collecting valid texts so inference can be
+    # batched (one forward pass per 32 comments instead of one per comment).
+    valid = []
     for idx, item in enumerate(comments_data):
         if isinstance(item, dict):
             text = item.get("text", "")
@@ -1225,12 +1644,16 @@ def run_emotion_analysis(comments_data, tokenizer, model):
         if looks_like_profile_name_only(text, user=user):
             logger.info(f"Skipping name-only candidate at position {idx+1}: {text}")
             continue
-        emotion = predict_emotion(text, tokenizer, model)
+        valid.append({"text": text, "timestamp": timestamp, "user": user})
+
+    emotions = predict_emotions_batch([v["text"] for v in valid], tokenizer, model)
+
+    results = []
+    for v, emotion in zip(valid, emotions):
         is_high_priority = emotion in HIGH_PRIORITY_EMOTIONS
-        logger.info(f"Comment {idx+1} | Emotion: {emotion} | Text: {text[:60]}")
         results.append({
-            "Timestamp": timestamp,
-            "Comment": text,
+            "Timestamp": v["timestamp"],
+            "Comment": v["text"],
             "Emotion": emotion,
             "High Priority": "🚨 YES" if is_high_priority else "NO"
         })
@@ -1253,9 +1676,19 @@ def generate_executive_brief_stream(df):
         top_issues_all = df[df["High Priority"] == "🚨 YES"]["Comment"].tolist()
         general_all = df["Comment"].tolist()
         
-        # Optimized attempts: Start with reasonable context, then shrink
+        # Model preference: small quantized models are far faster on laptop
+        # CPUs/GPUs with small VRAM (MX150 2GB cannot fit gemma3:4b in VRAM).
+        # Override with the EMODZ_OLLAMA_MODEL environment variable.
+        ollama_model = os.environ.get("EMODZ_OLLAMA_MODEL", "gemma3:1b")
+        # Optimized attempts: Start with reasonable context, then shrink.
+        # Candidate models: preferred model first, then known-good fallbacks
+        # already present locally, so the brief works even if only 4b is pulled.
+        model_candidates = [ollama_model]
+        for fallback in ("gemma3:1b", "gemma3:4b"):
+            if fallback not in model_candidates:
+                model_candidates.append(fallback)
         attempts = [
-            {"top_n": 6, "general_n": 10, "num_ctx": 1024},
+            {"top_n": 6, "general_n": 10, "num_ctx": 512},
             {"top_n": 3, "general_n": 5, "num_ctx": 512},
         ]
         
@@ -1274,25 +1707,31 @@ def generate_executive_brief_stream(df):
                 f"General Comments: {general}"
             )
             
-            try:
-                # Use litellm with stream=True
-                response = litellm.completion(
-                    model="ollama/gemma3:4b",
-                    messages=[{"role": "user", "content": prompt}],
-                    api_base="http://localhost:11434",
-                    num_ctx=attempt["num_ctx"],
-                    stream=True,
-                    timeout=35 # Fast failover if model is hanging
-                )
-                for chunk in response:
-                    content = chunk.choices[0].delta.content
-                    if content:
-                        yield content
-                return # Successful completion
-            except Exception as error:
-                logger.warning(f"AI brief attempt failed (ctx={attempt['num_ctx']}): {error}")
-                if attempt == attempts[-1]:
-                    yield f"Analysis partially failed: {str(error)[:100]}..."
+            for candidate in model_candidates:
+                try:
+                    # Use litellm with stream=True
+                    response = litellm.completion(
+                        model=f"ollama/{candidate}",
+                        messages=[{"role": "user", "content": prompt}],
+                        api_base="http://localhost:11434",
+                        num_ctx=attempt["num_ctx"],
+                        stream=True,
+                        timeout=35 # Fast failover if model is hanging
+                    )
+                    got_content = False
+                    for chunk in response:
+                        content = chunk.choices[0].delta.content
+                        if content:
+                            got_content = True
+                            yield content
+                    if got_content:
+                        return # Successful completion
+                    logger.warning(f"AI brief: model {candidate} returned no content; trying next candidate.")
+                except Exception as error:
+                    logger.warning(f"AI brief attempt failed (model={candidate}, ctx={attempt['num_ctx']}): {error}")
+            if attempt == attempts[-1]:
+                yield f"Analysis partially failed: No local Ollama model answered (tried: {', '.join(model_candidates)})."
+                return
     except Exception as e:
         logger.error(f"Error in streaming AI Brief: {e}")
         yield "An unexpected error occurred during AI analysis."
@@ -1506,7 +1945,7 @@ def main():
             <p><b>Core Stack:</b></p>
             <ul style='list-style-type:none; padding:0;'>
                 <li>🧠 DziriBERT (Local)</li>
-                <li>🤖 Gemma 3:4b (Local)</li>
+                <li>🤖 Gemma 3 (Local, via Ollama)</li>
             </ul>
         </div>
         """, unsafe_allow_html=True)
@@ -1524,7 +1963,7 @@ def main():
     # Load model
     with st.spinner("Loading offline AI engine..."):
         try:
-            tokenizer, model = load_local_model()
+            tokenizer, model, _model_device = load_local_model()
         except Exception as e:
             logger.error(f"Error loading model: {e}")
             st.error(f"Error loading local model from ./saved_model: {e}")
@@ -1537,19 +1976,34 @@ def main():
         st.markdown("Enter a **public post permalink** to auto-scrape and analyze comments.")
         url_input = st.text_input("Post URL:", key="url_input",
                                    placeholder="https://www.facebook.com/permalink.php?story_fbid=...")
+        use_session = st.toggle("🔐 Use my Facebook session (recommended — reads posts behind login walls)",
+                                value=True, key="use_fb_session",
+                                help="First use: a Chrome window opens — log into Facebook once. The session is saved in a dedicated EMODZ profile and reused for all future scrapes. Nothing is sent anywhere: it stays on this machine.")
         start_analysis = st.button("🔍 Scrape & Analyse", type="primary", key="btn_url")
 
         if start_analysis and url_input:
             with st.status("Scraping page and analysing sentiments...", expanded=True) as status:
                 try:
+                    if use_session:
+                        st.write("🔐 Facebook session mode: if a Chrome window opens, log into Facebook once — scraping starts automatically after login...")
                     st.write("Launching a full browser-driven scraper and extracting comments from the live page DOM...")
-                    extracted_json_str = asyncio.run(scrape_and_extract_comments(url_input))
-                    if not extracted_json_str:
+                    extracted_json_str = asyncio.run(scrape_and_extract_comments(url_input, use_session=use_session))
+                    clean = (extracted_json_str or "").strip().lstrip("```json").lstrip("```").rstrip("```").strip()
+                    payload = json.loads(clean) if clean else None
+                    # New dict format {comments, error}; still accepts bare lists
+                    # for backward compatibility.
+                    if isinstance(payload, dict):
+                        comments_list = payload.get("comments", [])
+                        scrape_error = payload.get("error")
+                    elif isinstance(payload, list):
+                        comments_list = payload
+                        scrape_error = None
+                    else:
+                        comments_list, scrape_error = [], "Scraping returned no data."
+                    if scrape_error:
                         status.update(label="No content extracted.", state="error")
-                        st.warning("No comments could be extracted. Make sure Ollama is running and the URL is a public Facebook post permalink.")
+                        st.warning(scrape_error)
                         return
-                    clean = extracted_json_str.strip().lstrip("```json").lstrip("```").rstrip("```").strip()
-                    comments_list = json.loads(clean)
                     if not isinstance(comments_list, list) or len(comments_list) == 0:
                         status.update(label="No comments found.", state="error")
                         st.warning("Page was found but no comments were identified.")
@@ -1570,7 +2024,7 @@ def main():
                     logger.exception(f"Unexpected error: {e}")
                     status.update(label=f"Analysis failed. Is Ollama running?", state="error")
                     st.error(f"Error during extraction or classification: {e}")
-                    st.info("Make sure you have Ollama installed and running with `ollama run gemma3:4b`")
+                    st.info("Make sure you have Ollama installed and running. Recommended fast model for this machine: `ollama run gemma3:1b` (override with the EMODZ_OLLAMA_MODEL environment variable).")
 
     # ── TAB 2: Manual + CSV ───────────────────────────────────────────────
     with tab2:

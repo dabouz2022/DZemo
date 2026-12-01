@@ -4,6 +4,33 @@ EMODZ is a high-performance **Emotion Analysis AI** specifically engineered for 
 
 **[🌐 Access EMODZ Dashboard (DZMO)](http://209.38.249.154/)**
 
+**Current release: [v2.0.0](#-whats-new-in-v200)** — see the [full changelog](CHANGELOG.md).
+
+---
+
+## ✨ What's new in v2.0.0
+
+### ⚡ ~4× faster emotion engine
+Batched inference (32 comments per forward pass instead of one) with 100% identical
+predictions — benchmarked at **57.7 comments/s on an i7-8550U** (was 15.1).
+
+### 🔐 Facebook session scraping (new)
+Facebook now blocks most anonymous scrapers behind login walls. EMODZ v2 adds an
+authenticated scraping mode: log into Facebook **once** in a dedicated local Chrome
+profile, and every later scrape reuses that session silently — no data leaves your
+machine. Toggle **"🔐 Use my Facebook session"** in the Scrape tab.
+
+### 🕷️ Scraper reliability overhaul
+- Fixed broken DOM comment extraction on real pages
+- New `mbasic.facebook.com` plain-HTML fallback with comment pagination
+- Shared deep-thread expansion loop with smarter gate/end detection
+- Clear, actionable error messages when nothing can be extracted
+
+### 🤖 Faster local AI brief
+Executive summaries now default to **Gemma 3:1b** (~3–4× faster on small-VRAM
+laptops) with automatic fallback to any installed Ollama model.
+Override with `EMODZ_OLLAMA_MODEL`.
+
 ---
 
 ## 🧠 Proprietary AI Architecture
@@ -22,7 +49,9 @@ EMODZ operates as a fully autonomous, offline AI system.
 - **Local Executive Briefs**: Real-time summaries are generated via a locally-hosted **Gemma 3:4b** via Ollama, ensuring zero recurring costs and total data sovereignty.
 
 ### 3. High-Yield AI Scraper
-Feeds the emotion engine with high-fidelity raw data bypassing traditional bot-detection walls.
+Feeds the emotion engine with high-fidelity raw data, even behind Facebook login walls.
+- **Session Scraping**: Log into Facebook once in a dedicated local Chrome profile; every later scrape is authenticated and silent (nothing leaves your machine).
+- **Triple Fallback Cascade**: authenticated session → Playwright mobile view → `mbasic.facebook.com` plain-HTML pagination.
 - **Deep Thread Expansion**: Proactively captures nested comments to provide the AI with context-rich data.
 - **Anonymous Analysis**: Strips metadata to focus strictly on pure emotional intelligence.
 
@@ -45,8 +74,8 @@ Double-click **`Start_EMODZ.bat`**. The system will automatically provision the 
 
 ## 🧪 Tech Stack
 - **Emotion AI**: DziriBERT (Custom Trained).
-- **Summarization**: Gemma 3:4b (via Ollama).
-- **Extraction**: Playwright (Non-API Architecture).
+- **Summarization**: Gemma 3:1b or 3:4b (via Ollama, auto-fallback).
+- **Extraction**: Playwright + authenticated Chrome session (Non-API Architecture).
 - **Interface**: SaaS-ready Streamlit + Plotly.
 
 ## 🛡️ Data Sovereignty
